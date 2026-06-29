@@ -2,18 +2,70 @@ import { beforeEach, describe, expect, mock, test } from "bun:test";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+import type { ExtensionAPI, SessionEntry } from "@mariozechner/pi-coding-agent";
 // Default export is the extension factory
 import initExtension, {
   ADJECTIVES,
+  buildResumeInitialMessage,
   detectWorktreeName,
   expandHome,
+  extractTaskContext,
   generateName,
   getBranchPrefix,
   getWorktreeDir,
+  HANDOFF_FILENAME,
   loadConfig,
   NOUNS,
+  parseCreateArgs,
+  planWorktree,
+  readConfigDirName,
+  renderHandoffMarkdown,
+  resolveBranchName,
+  shQuote,
 } from "./worktree.js";
+
+// Build a minimal message SessionEntry for handoff-extraction tests.
+function userEntry(text: string): SessionEntry {
+  return {
+    type: "message",
+    id: "u",
+    parentId: null,
+    timestamp: "",
+    message: { role: "user", content: text, timestamp: 0 },
+  } as unknown as SessionEntry;
+}
+
+function assistantEntry(
+  text: string,
+  toolCalls: Array<{ name: string; path: string }> = [],
+): SessionEntry {
+  const content: unknown[] = [];
+  if (text) content.push({ type: "text", text });
+  for (const tc of toolCalls) {
+    content.push({
+      type: "toolCall",
+      id: "t",
+      name: tc.name,
+      arguments: { path: tc.path },
+    });
+  }
+  return {
+    type: "message",
+    id: "a",
+    parentId: null,
+    timestamp: "",
+    message: {
+      role: "assistant",
+      content,
+      api: "anthropic-messages",
+      provider: "anthropic",
+      model: "x",
+      usage: {},
+      stopReason: "stop",
+      timestamp: 0,
+    },
+  } as unknown as SessionEntry;
+}
 
 // ---------------------------------------------------------------------------
 // Helpers: mock ExtensionAPI
@@ -492,5 +544,236 @@ describe("before_agent_start event", () => {
     const result = await pi._events.before_agent_start(event, ctx);
 
     expect(result).toBeUndefined();
+  });
+});
+
+// ===================================================================
+// Unit tests — new flags, detection, and handoff helpers
+// ===================================================================
+
+describe("detectWorktreeName (custom dir)", () => {
+  test("matches a custom worktree dir name", () => {
+    expect(detectWorktreeName("/repo/trees/my-feat/src", "trees")).toBe(
+      "my-feat",
+    );
+  });
+
+  test("does not match the default dir when a custom dir is configured", () => {
+    expect(detectWorktreeName("/repo/.worktrees/foo", "trees")).toBeNull();
+  });
+
+  test("escapes regex metacharacters in the dir name", () => {
+    expect(detectWorktreeName("/repo/wt.dir/foo", "wt.dir")).toBe("foo");
+    expect(detectWorktreeName("/repo/wtXdir/foo", "wt.dir")).toBeNull();
+  });
+});
+
+describe("readConfigDirName", () => {
+  let tmpDir: string;
+
+  beforeEach(() => {
+    tmpDir = mkdtempSync(join(tmpdir(), "pi-wt-cfg-"));
+  });
+
+  test("returns default when no config exists", () => {
+    expect(readConfigDirName(tmpDir)).toBe(".worktrees");
+  });
+
+  test("returns the configured dir basename, walking up", () => {
+    const piDir = join(tmpDir, ".pi");
+    mkdirSync(piDir, { recursive: true });
+    writeFileSync(
+      join(piDir, "worktree.json"),
+      JSON.stringify({ dir: "build/trees" }),
+    );
+    const nested = join(tmpDir, "src", "lib");
+    mkdirSync(nested, { recursive: true });
+    expect(readConfigDirName(nested)).toBe("trees");
+  });
+});
+
+describe("getWorktreeDir (dir override)", () => {
+  test("prefers the explicit override over config and default", () => {
+    expect(getWorktreeDir("/repo", { dir: "cfg" }, "override")).toBe(
+      resolve("/repo", "override"),
+    );
+  });
+
+  test("expands ~ in an override", () => {
+    const home = require("node:os").homedir();
+    expect(getWorktreeDir("/repo", {}, "~/wt")).toBe(join(home, "wt"));
+  });
+});
+
+describe("resolveBranchName", () => {
+  test("defaults to prefix + name", () => {
+    expect(resolveBranchName({}, "foo")).toBe("worktree/foo");
+  });
+
+  test("uses the configured prefix", () => {
+    expect(resolveBranchName({ branchPrefix: "wt/" }, "foo")).toBe("wt/foo");
+  });
+
+  test("uses an explicit branch override verbatim", () => {
+    expect(resolveBranchName({ branchPrefix: "wt/" }, "foo", "feat/bar")).toBe(
+      "feat/bar",
+    );
+  });
+
+  test("ignores a blank override", () => {
+    expect(resolveBranchName({}, "foo", "   ")).toBe("worktree/foo");
+  });
+});
+
+describe("parseCreateArgs", () => {
+  test("parses a bare name", () => {
+    expect(parseCreateArgs("my-feat")).toEqual({ name: "my-feat" });
+  });
+
+  test("parses value flags (space and = forms)", () => {
+    expect(
+      parseCreateArgs("foo --dir /tmp/wt --branch=feat/x --base main"),
+    ).toEqual({ name: "foo", dir: "/tmp/wt", branch: "feat/x", base: "main" });
+  });
+
+  test("parses --resume and --no-resume", () => {
+    expect(parseCreateArgs("foo --resume").resume).toBe(true);
+    expect(parseCreateArgs("foo --no-resume").resume).toBe(false);
+    expect(parseCreateArgs("foo").resume).toBeUndefined();
+  });
+
+  test("joins multiple positionals so a spaced name stays invalid", () => {
+    expect(parseCreateArgs("foo bar").name).toBe("foo bar");
+  });
+
+  test("flags may precede the name", () => {
+    expect(parseCreateArgs("--dir x foo")).toEqual({ name: "foo", dir: "x" });
+  });
+
+  test("empty input yields no name", () => {
+    expect(parseCreateArgs("").name).toBeUndefined();
+  });
+});
+
+describe("planWorktree", () => {
+  test("composes path, branch, and base with overrides", () => {
+    const plan = planWorktree("/repo", { branchPrefix: "wt/" }, "foo", {
+      dir: "trees",
+      base: "develop",
+    });
+    expect(plan.worktreePath).toBe(resolve("/repo", "trees", "foo"));
+    expect(plan.branch).toBe("wt/foo");
+    expect(plan.base).toBe("develop");
+  });
+
+  test("defaults base to HEAD", () => {
+    expect(planWorktree("/repo", {}, "foo").base).toBe("HEAD");
+  });
+});
+
+describe("extractTaskContext", () => {
+  test("captures first user task, latest assistant state, and edited files", () => {
+    const entries = [
+      userEntry("Implement feature X"),
+      assistantEntry("Working on it", [
+        { name: "edit", path: "src/a.ts" },
+        { name: "write", path: "src/b.ts" },
+      ]),
+      userEntry("also do Y"),
+      assistantEntry("Latest plan: finish Y", [
+        { name: "edit", path: "src/a.ts" },
+        { name: "read", path: "src/c.ts" },
+      ]),
+    ];
+    const ctx = extractTaskContext(entries);
+    expect(ctx.task).toBe("Implement feature X");
+    expect(ctx.latestState).toBe("Latest plan: finish Y");
+    expect(ctx.editedFiles).toEqual(["src/a.ts", "src/b.ts"]);
+  });
+
+  test("handles an empty session", () => {
+    expect(extractTaskContext([])).toEqual({
+      task: null,
+      latestState: null,
+      editedFiles: [],
+    });
+  });
+});
+
+describe("renderHandoffMarkdown", () => {
+  test("includes task, state, files, stale-path warning, and transcript", () => {
+    const md = renderHandoffMarkdown({
+      task: "Do X",
+      latestState: "Halfway",
+      editedFiles: ["src/a.ts"],
+      originalCwd: "/repo",
+      worktreePath: "/repo/.worktrees/foo",
+      branch: "worktree/foo",
+      transcriptPath: "/sessions/x.jsonl",
+    });
+    expect(md).toContain("# Worktree handoff");
+    expect(md).toContain("Do X");
+    expect(md).toContain("Halfway");
+    expect(md).toContain("src/a.ts");
+    expect(md).toContain("/repo/.worktrees/foo");
+    expect(md).toContain("stale");
+    expect(md).toContain("/sessions/x.jsonl");
+  });
+
+  test("omits the transcript section when absent and notes missing content", () => {
+    const md = renderHandoffMarkdown({
+      task: null,
+      latestState: null,
+      editedFiles: [],
+      originalCwd: "/repo",
+      worktreePath: "/repo/.worktrees/foo",
+      branch: "worktree/foo",
+    });
+    expect(md).not.toContain("Full prior transcript");
+    expect(md).toContain("(no prior user message captured)");
+    expect(md).toContain("(none recorded)");
+  });
+});
+
+describe("buildResumeInitialMessage", () => {
+  test("references the handoff path and warns about stale paths", () => {
+    const msg = buildResumeInitialMessage("./.pi/worktree-handoff.md");
+    expect(msg).toContain("./.pi/worktree-handoff.md");
+    expect(msg).toContain("stale");
+  });
+});
+
+describe("shQuote", () => {
+  test("wraps in single quotes", () => {
+    expect(shQuote("/tmp/a b")).toBe("'/tmp/a b'");
+  });
+
+  test("escapes embedded single quotes", () => {
+    expect(shQuote("a'b")).toBe("'a'\\''b'");
+  });
+});
+
+describe("extension registration (new flags)", () => {
+  test("registers dir/branch/base flags", () => {
+    const pi = createMockPi();
+    initExtension(pi);
+    expect(pi.registerFlag).toHaveBeenCalledWith(
+      "worktree-dir",
+      expect.objectContaining({ type: "string" }),
+    );
+    expect(pi.registerFlag).toHaveBeenCalledWith(
+      "worktree-branch",
+      expect.objectContaining({ type: "string" }),
+    );
+    expect(pi.registerFlag).toHaveBeenCalledWith(
+      "worktree-base",
+      expect.objectContaining({ type: "string" }),
+    );
+  });
+});
+
+describe("HANDOFF_FILENAME", () => {
+  test("is the expected handoff file name", () => {
+    expect(HANDOFF_FILENAME).toBe("worktree-handoff.md");
   });
 });
