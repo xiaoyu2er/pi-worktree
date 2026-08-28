@@ -198,42 +198,53 @@ export function getBranchPrefix(config: WorktreeConfig): string {
 }
 
 // ---------------------------------------------------------------------------
-// Extension
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
 // Relaunch helper
 // ---------------------------------------------------------------------------
 
-/**
- * Relaunch pi in the given directory by injecting `cd <path> && pi` into
- * the current terminal via cmux or tmux send-keys.
- * Returns true if a relaunch was triggered, false if not in a multiplexer.
- */
-function relaunchInPlace(_pi: ExtensionAPI, worktreePath: string): boolean {
-  const cmd = `cd '${worktreePath}' && pi\n`;
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
 
-  const hasCmux = process.env.CMUX_SURFACE_ID;
-  const hasTmux = process.env.TMUX;
+export function getRelaunchCommand(
+  worktreePath: string,
+  env: NodeJS.ProcessEnv = process.env,
+): { command: string; args: string[] } | null {
+  const piCommand = `cd ${shellQuote(worktreePath)} && exec pi`;
+  const terminalInput = `${piCommand}\n`;
 
-  let shellCmd: string;
-  if (hasCmux) {
-    const surfaceId = process.env.CMUX_SURFACE_ID;
-    shellCmd = `sleep 0.3 && cmux send --surface '${surfaceId}' '${cmd}'`;
-  } else if (hasTmux) {
-    shellCmd = `sleep 0.3 && tmux send-keys '${cmd}'`;
-  } else {
-    return false;
+  if (env.TERM_PROGRAM === "supacode" || env.SUPACODE_SOCKET_PATH) {
+    return { command: "supacode", args: ["tab", "new", "-i", piCommand] };
   }
+  if (env.CMUX_SURFACE_ID) {
+    return {
+      command: "bash",
+      args: [
+        "-c",
+        `sleep 0.3 && cmux send --surface ${shellQuote(env.CMUX_SURFACE_ID)} ${shellQuote(terminalInput)}`,
+      ],
+    };
+  }
+  if (env.TMUX) {
+    return {
+      command: "bash",
+      args: ["-c", `sleep 0.3 && tmux send-keys ${shellQuote(terminalInput)}`],
+    };
+  }
+  return null;
+}
 
-  // Spawn detached so it outlives pi's shutdown
+/** Relaunch Pi in the worktree via Supacode, cmux, or tmux. */
+function relaunchInPlace(_pi: ExtensionAPI, worktreePath: string): boolean {
+  const relaunch = getRelaunchCommand(worktreePath);
+  if (!relaunch) return false;
+
+  // Spawn detached so it outlives Pi's shutdown.
   const { spawn } = require("node:child_process");
-  const child = spawn("bash", ["-c", shellCmd], {
+  const child = spawn(relaunch.command, relaunch.args, {
     detached: true,
     stdio: "ignore",
   });
   child.unref();
-
   return true;
 }
 
