@@ -39,7 +39,7 @@ pi --worktree
 /worktree list
 ```
 
-When cmux or tmux is detected, Pi relaunches itself in the worktree directory within the same terminal. Without a multiplexer, it prints the path for manual `cd && pi`.
+When Supacode is detected, Pi opens the worktree in a new tab. With cmux or tmux, Pi relaunches itself in the worktree directory within the same terminal. Otherwise, it prints the path for manual `cd && pi`.
 
 ## Project configuration
 
@@ -89,7 +89,7 @@ Don't forget to add the worktree directory to `.gitignore`:
 2. `git worktree remove --force .worktrees/my-feature`
 3. `git branch -D worktree/my-feature`
 
-**Relaunch strategy:** Pi's tools (bash, read, edit, etc.) bind to the working directory at startup via closure — there is no way to change it mid-session. When a worktree is created from the main repo, Pi shuts down and injects `cd <worktree> && pi` into the terminal via `cmux send` or `tmux send-keys`, so Pi restarts with the correct cwd.
+**Relaunch strategy:** Pi's tools (bash, read, edit, etc.) bind to the working directory at startup via closure — there is no way to change it mid-session. When a worktree is created from the main repo, Pi opens a new Supacode tab or injects `cd <worktree> && pi` via `cmux send` or `tmux send-keys`, so Pi restarts with the correct cwd.
 
 ## Examples
 

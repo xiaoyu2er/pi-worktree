@@ -10,6 +10,7 @@ import initExtension, {
   expandHome,
   generateName,
   getBranchPrefix,
+  getRelaunchCommand,
   getWorktreeDir,
   loadConfig,
   NOUNS,
@@ -248,6 +249,34 @@ describe("getBranchPrefix", () => {
 
   test("uses custom prefix from config", () => {
     expect(getBranchPrefix({ branchPrefix: "wt/" })).toBe("wt/");
+  });
+});
+
+describe("getRelaunchCommand", () => {
+  test("opens a new Supacode tab in the worktree", () => {
+    expect(
+      getRelaunchCommand("/repo/.worktrees/my feature", {
+        TERM_PROGRAM: "supacode",
+      }),
+    ).toEqual({
+      command: "supacode",
+      args: ["tab", "new", "-i", "cd '/repo/.worktrees/my feature' && exec pi"],
+    });
+  });
+
+  test("quotes apostrophes in worktree paths", () => {
+    expect(
+      getRelaunchCommand("/repo/user's-worktree", {
+        SUPACODE_SOCKET_PATH: "/tmp/supacode.sock",
+      }),
+    ).toEqual({
+      command: "supacode",
+      args: ["tab", "new", "-i", "cd '/repo/user'\\''s-worktree' && exec pi"],
+    });
+  });
+
+  test("returns null outside supported terminals", () => {
+    expect(getRelaunchCommand("/repo/.worktrees/foo", {})).toBeNull();
   });
 });
 
